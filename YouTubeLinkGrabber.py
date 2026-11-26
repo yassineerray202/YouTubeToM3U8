@@ -1,142 +1,125 @@
-#! /usr/bin/python3
+#!/usr/bin/env python3
+"""Generate an IPTV M3U playlist from public YouTube livestreams using yt-dlp.
+Only genuine HLS manifest URLs are emitted; failed channels are skipped.
+"""
+import logging
 import os
+import sys
 from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+import xml.etree.ElementTree as ET
+from yt_dlp import YoutubeDL
 
-import pytz
-import requests
-from lxml import etree
-from bs4 import BeautifulSoup
-
-tz = pytz.timezone('Europe/London')
-channels = []
-
-
-def generate_times(curr_dt: datetime):
-    """
-Generate 3-hourly blocks of times based on a current date
-    :param curr_dt: The current time the script is executed
-    :return: A tuple that contains a list of start dates and a list of end dates
-    """
-    # Floor the last hour (e.g. 13:54:00 -> 13:00:00) and add timezone information
-    last_hour = curr_dt.replace(microsecond=0, second=0, minute=0)
-    last_hour = tz.localize(last_hour)
-    start_dates = [last_hour]
-
-    # Generate start times that are spaced out by three hours
-    for x in range(7):
-        last_hour += timedelta(hours=3)
-        start_dates.append(last_hour)
-
-    # Copy everything except the first start date to a new list, then add a final end date three hours after the last
-    # start date
-    end_dates = start_dates[1:]
-    end_dates.append(start_dates[-1] + timedelta(hours=3))
-
-    return start_dates, end_dates
+ROOT = Path(__file__).resolve().parent
+LOG = logging.getLogger("youtube_m3u")
 
 
-def build_xml_tv(streams: list) -> bytes:
-    """
-Build an XMLTV file based on provided stream information
-    :param streams: List of tuples containing channel/stream name, ID and category
-    :return: XML as bytes
-    """
-    data = etree.Element("tv")
-    data.set("generator-info-name", "youtube-live-epg")
-    data.set("generator-info-url", "https://github.com/dp247/YouTubeToM3U8")
-
-    for stream in streams:
-        channel = etree.SubElement(data, "channel")
-        channel.set("id", stream[1])
-        name = etree.SubElement(channel, "display-name")
-        name.set("lang", "en")
-        name.text = stream[0]
-
-        dt_format = '%Y%m%d%H%M%S %z'
-        start_dates, end_dates = generate_times(datetime.now())
-
-        for idx, val in enumerate(start_dates):
-            programme = etree.SubElement(data, 'programme')
-            programme.set("channel", stream[1])
-            programme.set("start", val.strftime(dt_format))
-            programme.set("stop", end_dates[idx].strftime(dt_format))
-
-            title = etree.SubElement(programme, "title")
-            title.set('lang', 'en')
-            title.text = stream[3] if stream[3] != '' else f'LIVE: {stream[0]}'
-            description = etree.SubElement(programme, "desc")
-            description.set('lang', 'en')
-            description.text = stream[4] if stream[4] != '' else 'No description provided'
-            icon = etree.SubElement(programme, "icon")
-            icon.set('src', stream[5])
-
-    return etree.tostring(data, pretty_print=True, encoding='utf-8')
+class QuietLogger:
+    def debug(self, msg): pass
+    def warning(self, msg): logging.warning("%s", msg)
+    def error(self, msg): logging.error("%s", msg)
 
 
-def grab(url: str):
-    """
-Grabs the live-streaming M3U8 file
-    :param url: The YouTube URL of the livestream
-    """
-    if '&' in url:
-        url = url.split('&')[0]
-
-    requests.packages.urllib3.disable_warnings()
-    stream_info = requests.get(url, timeout=15)
-    response = stream_info.text
-    soup = BeautifulSoup(stream_info.text, features="html.parser")
-
-
-    if '.m3u8' not in response or stream_info.status_code != 200:
-        print("https://www.youtube.com/watch?v=1oh9IEwBbFY")
-        return
-    end = response.find('.m3u8') + 5
-    tuner = 100
-    while True:
-        if 'https://' in response[end - tuner: end]:
-            link = response[end - tuner: end]
-            start = link.find('https://')
-            end = link.find('.m3u8') + 5
-
-            stream_title = soup.find("meta", property="og:title")["content"]
-            stream_desc = soup.find("meta", property="og:description")["content"]
-            stream_image_url = soup.find("meta", property="og:image")["content"]
-            channels.append((channel_name, channel_id, category, stream_title, stream_desc, stream_image_url))
-
-            break
-        else:
-            tuner += 5
-    print(f"{link[start: end]}")
-
-
-channel_name = ''
-channel_id = ''
-category = ''
-
-# Open text file and parse stream information and URL
-with open('./youtubeLink.txt', encoding='utf-8') as f:
-    print("#EXTM3U")
-    for line in f:
-        line = line.strip()
-        if not line or line.startswith('##'):
+def parse_channels(path):
+    result, current = [], None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
             continue
-        if not line.startswith('https:'):
-            line = line.split('||')
-            channel_name = line[0].strip()
-            channel_id = line[1].strip()
-            category = line[2].strip().title()
-            print(
-                f'\n#EXTINF:-1 tvg-id="{channel_id}" tvg-name="{channel_name}" group-title="{category}", {channel_name}')
+        if "||" in line:
+            parts = [x.strip() for x in line.split("||", 2)]
+            current = dict(name=parts[0], id=parts[1], category=parts[2].title()) if len(parts) == 3 and all(parts) else None
+        elif current and line.startswith(("https://", "http://")):
+            current["source_url"] = line
+            result.append(current)
+            current = None
         else:
-            grab(line)
+            current = None
+    return result
 
-# Time to build an XMLTV file based on stream data
-channel_xml = build_xml_tv(channels)
-with open('epg.xml', 'wb') as f:
-    f.write(channel_xml)
-    f.close()
 
-# Remove temp files from project dir
-if 'temp.txt' in os.listdir():
-    os.system('rm temp.txt')
-    os.system('rm watch*')
+def is_hls(fmt):
+    protocol = (fmt.get("protocol") or "").lower()
+    format_id = (fmt.get("format_id") or "").lower()
+    url = fmt.get("url") or ""
+    path = urlparse(url).path.lower()
+    return protocol in {"m3u8", "m3u8_native"} or ("hls" in format_id and url.startswith("https://")) or path.endswith(".m3u8") or "/api/manifest/hls_playlist/" in path
+
+
+def extract_hls(source_url):
+    opts = dict(quiet=True, no_warnings=True, logger=QuietLogger(), noplaylist=True,
+                skip_download=True, socket_timeout=25, retries=2, fragment_retries=2)
+    cookiefile = os.environ.get("YOUTUBE_COOKIES_FILE")
+    if cookiefile and Path(cookiefile).is_file():
+        opts["cookiefile"] = cookiefile
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(source_url, download=False)
+    if not info:
+        raise RuntimeError("yt-dlp returned no stream information")
+    candidates = [f for f in (info.get("formats") or []) if f.get("url") and is_hls(f)]
+    top = {"url": info.get("url"), "protocol": info.get("protocol"), "format_id": info.get("format_id")}
+    if top["url"] and is_hls(top):
+        candidates.append(top)
+    if not candidates:
+        raise RuntimeError("No HLS manifest returned; stream may be offline, restricted, or require verification")
+    chosen = max(candidates, key=lambda f: (float(f.get("tbr") or 0), int(f.get("height") or 0)))
+    parsed = urlparse(chosen["url"])
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError("Extractor returned an invalid HLS URL")
+    return dict(url=chosen["url"], title=info.get("title") or "Live stream",
+                description=(info.get("description") or "")[:1000],
+                thumbnail=info.get("thumbnail") or "")
+
+
+def attr(s):
+    return (s or "").replace('"', "'").replace("\n", " ").strip()
+
+
+def make_epg(channels):
+    tz = ZoneInfo("Europe/London")
+    now = datetime.now(tz).replace(minute=0, second=0, microsecond=0)
+    tv = ET.Element("tv", {"generator-info-name": "YouTube Live EPG (yt-dlp)"})
+    for c in channels:
+        ch = ET.SubElement(tv, "channel", {"id": c["id"]})
+        ET.SubElement(ch, "display-name", {"lang": "en"}).text = c["name"]
+        for i in range(8):
+            start = now + timedelta(hours=3*i)
+            end = start + timedelta(hours=3)
+            p = ET.SubElement(tv, "programme", {"channel": c["id"],
+                "start": start.strftime("%Y%m%d%H%M%S %z"),
+                "stop": end.strftime("%Y%m%d%H%M%S %z")})
+            ET.SubElement(p, "title", {"lang": "en"}).text = c["title"]
+            ET.SubElement(p, "desc", {"lang": "en"}).text = c["description"] or "Live stream"
+            if c["thumbnail"]:
+                ET.SubElement(p, "icon", {"src": c["thumbnail"]})
+    return ET.tostring(tv, encoding="utf-8", xml_declaration=True)
+
+
+def main():
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s: %(message)s")
+    source = ROOT / "youtubeLink.txt"
+    if not source.exists():
+        LOG.error("youtubeLink.txt not found")
+        return 1
+    channels = parse_channels(source)
+    lines, successful = ["#EXTM3U"], []
+    for channel in channels:
+        try:
+            LOG.info("Extracting %s", channel["name"])
+            item = {**channel, **extract_hls(channel["source_url"])}
+            successful.append(item)
+            lines += [f'#EXTINF:-1 tvg-id="{attr(item["id"])}" tvg-name="{attr(item["name"])}" group-title="{attr(item["category"])}",{attr(item["name"])}', item["url"]]
+            LOG.info("Added %s", item["name"])
+        except Exception as exc:
+            LOG.error("Skipped %s: %s", channel["name"], exc)
+    (ROOT / "youtube.m3u8").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (ROOT / "epg.xml").write_bytes(make_epg(successful))
+    LOG.info("Extracted %d/%d channels", len(successful), len(channels))
+    return 2 if channels and not successful else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+                       
